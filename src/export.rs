@@ -1,5 +1,5 @@
 use crate::record::LogRecord;
-use crate::stats::{LogStats, RateBucket};
+use crate::stats::{LogStats, RateBucket, TopMessage};
 use std::io::{self, Write};
 
 /// Output format for export.
@@ -244,6 +244,61 @@ fn export_stats_csv<W: Write>(writer: &mut W, stats: &LogStats) -> io::Result<()
     Ok(())
 }
 
+/// Export top message groups in the specified format.
+pub fn export_top_messages<W: Write>(
+    writer: &mut W,
+    top: &[TopMessage],
+    format: OutputFormat,
+) -> io::Result<()> {
+    match format {
+        OutputFormat::Table => export_top_table(writer, top),
+        OutputFormat::Json => export_top_json(writer, top),
+        OutputFormat::Csv => export_top_csv(writer, top),
+    }
+}
+
+fn export_top_table<W: Write>(writer: &mut W, top: &[TopMessage]) -> io::Result<()> {
+    writeln!(writer, "{:>6}  {:>5}   {}", "COUNT", "PCT%", "MESSAGE")?;
+    writeln!(writer, "{}", "-".repeat(80))?;
+    for t in top {
+        writeln!(writer, "{:>6}  {:>5.1}%  {}", t.count, t.percent, t.representative)?;
+    }
+    writeln!(writer, "({} message groups)", top.len())?;
+    Ok(())
+}
+
+fn export_top_json<W: Write>(writer: &mut W, top: &[TopMessage]) -> io::Result<()> {
+    use serde_json::json;
+    let arr: Vec<_> = top
+        .iter()
+        .map(|t| {
+            json!({
+                "count": t.count,
+                "percent": t.percent,
+                "representative": t.representative,
+                "normalized": t.normalized,
+            })
+        })
+        .collect();
+    writeln!(writer, "{}", serde_json::to_string_pretty(&arr).unwrap())?;
+    Ok(())
+}
+
+fn export_top_csv<W: Write>(writer: &mut W, top: &[TopMessage]) -> io::Result<()> {
+    writeln!(writer, "count,percent,representative,normalized")?;
+    for t in top {
+        writeln!(
+            writer,
+            "{},{:.4},{},{}",
+            t.count,
+            t.percent,
+            csv_escape(&t.representative),
+            csv_escape(&t.normalized)
+        )?;
+    }
+    Ok(())
+}
+
 /// Format a single record as a one-line summary.
 pub fn format_record_oneline(record: &LogRecord) -> String {
     let ts = record
@@ -365,5 +420,64 @@ mod tests {
         let line = format_record_oneline(&record);
         assert!(line.contains("[WARN]"));
         assert!(line.contains("disk full"));
+    }
+
+    fn make_top_message(normalized: &str, count: usize, pct: f64, repr: &str) -> TopMessage {
+        TopMessage {
+            normalized: normalized.to_string(),
+            count,
+            percent: pct,
+            representative: repr.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_export_top_table() {
+        let top = vec![make_top_message("user <N> logged in", 5, 50.0, "user 42 logged in")];
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &top).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("COUNT"));
+        assert!(output.contains("PCT%"));
+        assert!(output.contains("MESSAGE"));
+        assert!(output.contains("groups"));
+        assert!(output.contains("user 42 logged in"));
+    }
+
+    #[test]
+    fn test_export_top_json() {
+        let top = vec![make_top_message("user <N> logged in", 5, 50.0, "user 42 logged in")];
+        let mut buf = Vec::new();
+        export_top_json(&mut buf, &top).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0].get("count").is_some());
+        assert!(arr[0].get("percent").is_some());
+        assert!(arr[0].get("representative").is_some());
+        assert!(arr[0].get("normalized").is_some());
+        assert!(arr[0]["percent"].is_f64());
+    }
+
+    #[test]
+    fn test_export_top_csv() {
+        let top = vec![
+            make_top_message("user <N> logged in", 5, 50.0, "user 42 logged in"),
+            make_top_message("disk full", 3, 30.0, "disk full"),
+        ];
+        let mut buf = Vec::new();
+        export_top_csv(&mut buf, &top).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert_eq!(output.lines().count(), 3);
+        assert!(output.starts_with("count,percent,representative,normalized\n"));
+    }
+
+    #[test]
+    fn test_export_top_empty_table() {
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &[]).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("(0 message groups)"));
     }
 }
