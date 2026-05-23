@@ -163,13 +163,17 @@ impl FilterCriteria {
     }
 }
 
+/// Lazily iterate over records that match all criteria.
+pub fn iter_matching<'a>(
+    records: &'a [LogRecord],
+    criteria: &'a FilterCriteria,
+) -> impl Iterator<Item = &'a LogRecord> + 'a {
+    records.iter().filter(move |r| criteria.matches(r))
+}
+
 /// Apply filter criteria to a collection of records.
 pub fn filter_records(records: &[LogRecord], criteria: &FilterCriteria) -> Vec<LogRecord> {
-    records
-        .iter()
-        .filter(|r| criteria.matches(r))
-        .cloned()
-        .collect()
+    iter_matching(records, criteria).cloned().collect()
 }
 
 /// Parse a field match expression like "field=value" or "field~regex".
