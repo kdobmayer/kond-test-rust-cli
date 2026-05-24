@@ -1,3 +1,4 @@
+mod alert;
 mod export;
 mod filter;
 mod format;
