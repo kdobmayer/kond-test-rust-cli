@@ -1,3 +1,4 @@
+mod correlate;
 mod export;
 mod filter;
 mod format;
@@ -146,6 +147,22 @@ enum Commands {
         #[arg(short = 'n', long)]
         limit: Option<usize>,
     },
+
+    /// Correlate log entries across multiple files by a shared key field
+    Correlate {
+        /// Input files (at least one required)
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// Field name to correlate on (e.g., request_id, trace_id)
+        #[arg(short, long)]
+        key: String,
+        /// Output format (table, json, csv)
+        #[arg(short, long, default_value = "table")]
+        format: String,
+        /// Force input format for all files (json, logfmt, syslog)
+        #[arg(long)]
+        input_format: Option<String>,
+    },
 }
 
 fn main() {
@@ -231,6 +248,12 @@ fn main() {
             level.as_deref(),
             limit,
         ),
+        Commands::Correlate {
+            files,
+            key,
+            format,
+            input_format,
+        } => cmd_correlate(&files, &key, &format, input_format.as_deref()),
     };
 
     if let Err(e) = result {
@@ -535,6 +558,54 @@ fn cmd_export(
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     export::export_records(&mut handle, &records, out_format)
+        .map_err(|e| format!("export error: {}", e))?;
+
+    Ok(())
+}
+
+fn cmd_correlate(
+    files: &[String],
+    key_field: &str,
+    output: &str,
+    input_format: Option<&str>,
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("at least one input file required".to_string());
+    }
+    if files.iter().filter(|file| file.as_str() == "-").count() > 1 {
+        return Err("stdin ('-') can only be specified once".to_string());
+    }
+
+    let mut all_records: Vec<record::LogRecord> = Vec::new();
+
+    for file in files {
+        let content = read_input(file).map_err(|e| format!("failed to read '{}': {}", file, e))?;
+        let lines: Vec<&str> = content.lines().collect();
+        let fmt = resolve_format(input_format, None, &lines);
+        let mut records = format::parse_content_with_format(&content, &fmt);
+
+        for r in &mut records {
+            r.fields
+                .insert(correlate::SOURCE_FIELD.to_string(), file.to_string());
+        }
+
+        all_records.extend(records);
+    }
+
+    let out_format = OutputFormat::from_str(output)
+        .ok_or_else(|| format!("unknown output format: {}", output))?;
+
+    let groups = correlate::correlate_records(all_records, key_field);
+
+    eprintln!(
+        "Found {} correlation groups for key '{}'",
+        groups.len(),
+        key_field
+    );
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    correlate::export_correlation_groups(&mut handle, &groups, key_field, out_format)
         .map_err(|e| format!("export error: {}", e))?;
 
     Ok(())
