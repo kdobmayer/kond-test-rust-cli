@@ -10,10 +10,11 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
 use std::process;
 
+use crate::alert::{AlertEngine, AlertFired, AlertRule};
 use crate::export::OutputFormat;
 use crate::filter::{parse_field_match, FilterCriteria};
 use crate::format::{detect_format_multi, parse_content_with_format, LogFormat};
-use crate::record::LogLevel;
+use crate::record::{LogLevel, LogRecord};
 use crate::stats::{BucketDuration, compute_level_rates, compute_stats, error_rate, top_field_values};
 use crate::watch::{format_watch_line, watch_stream};
 
@@ -125,6 +126,12 @@ enum Commands {
         /// Disable color output
         #[arg(long)]
         no_color: bool,
+        /// Path to YAML alert rules file
+        #[arg(long)]
+        rules: Option<String>,
+        /// Alert output format: text (default) or json
+        #[arg(long, default_value = "text")]
+        alert_format: String,
     },
 
     /// Export log records in various formats
@@ -208,6 +215,8 @@ fn main() {
             field_match,
             format,
             no_color,
+            rules,
+            alert_format,
         } => cmd_watch(
             &file,
             level.as_deref(),
@@ -216,6 +225,8 @@ fn main() {
             &field_match,
             format.as_deref(),
             no_color,
+            rules.as_deref(),
+            &alert_format,
         ),
         Commands::Export {
             file,
@@ -460,6 +471,54 @@ fn cmd_stats(
     Ok(())
 }
 
+fn load_alert_rules(path: &str) -> Result<Vec<AlertRule>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read rules file '{}': {}", path, e))?;
+    serde_yaml::from_str(&content)
+        .map_err(|e| format!("failed to parse rules file '{}': {}", path, e))
+}
+
+fn resolve_watch_format(format_str: Option<&str>) -> Option<LogFormat> {
+    format_str.and_then(|fmt| match fmt.to_lowercase().as_str() {
+        "json" => Some(LogFormat::Json),
+        "logfmt" => Some(LogFormat::Logfmt),
+        "syslog" => Some(LogFormat::Syslog),
+        _ => {
+            eprintln!("warning: unknown format '{}', auto-detecting", fmt);
+            None
+        }
+    })
+}
+
+fn normalize_alert_format(alert_format: &str) -> Result<&str, String> {
+    match alert_format.to_lowercase().as_str() {
+        "text" => Ok("text"),
+        "json" => Ok("json"),
+        _ => Err(format!(
+            "unknown alert output format: {} (expected 'text' or 'json')",
+            alert_format
+        )),
+    }
+}
+
+fn format_alert(alert: &AlertFired, fmt: &str) -> String {
+    match fmt {
+        "json" => serde_json::json!({
+            "alert": alert.rule_name,
+            "message": alert.message,
+            "timestamp": alert.record_timestamp.map(|ts| ts.to_rfc3339()),
+        })
+        .to_string(),
+        _ => {
+            let ts_part = alert
+                .record_timestamp
+                .map(|ts| format!(" (at {})", ts.to_rfc3339()))
+                .unwrap_or_default();
+            format!("[ALERT] {}: {}{}", alert.rule_name, alert.message, ts_part)
+        }
+    }
+}
+
 fn cmd_watch(
     file: &str,
     level: Option<&str>,
@@ -468,37 +527,55 @@ fn cmd_watch(
     field_matches: &[String],
     format_str: Option<&str>,
     no_color: bool,
+    rules_path: Option<&str>,
+    alert_format: &str,
 ) -> Result<(), String> {
     let criteria = build_filter_criteria(level, min_level, None, None, field_matches, pattern)?;
 
-    let log_format = format_str.and_then(|f| match f.to_lowercase().as_str() {
-        "json" => Some(LogFormat::Json),
-        "logfmt" => Some(LogFormat::Logfmt),
-        "syslog" => Some(LogFormat::Syslog),
-        _ => None,
-    });
+    let log_format = resolve_watch_format(format_str);
+
+    let mut alert_engine: Option<AlertEngine> = match rules_path {
+        Some(path) => {
+            let rules = load_alert_rules(path)?;
+            Some(AlertEngine::new(rules).map_err(|e| format!("alert engine error: {}", e))?)
+        }
+        None => None,
+    };
+
+    let alert_fmt = normalize_alert_format(alert_format)?;
+    let mut on_alert = |alert: &AlertFired| {
+        eprintln!("{}", format_alert(alert, alert_fmt));
+    };
+
+    let mut display = |record: &LogRecord| {
+        if no_color {
+            println!("{}", format_watch_line(record));
+        } else {
+            println!("{}", watch::format_watch_line_colored(record));
+        }
+    };
 
     if file == "-" {
-        // Read from stdin
         let stdin = io::stdin();
         let reader = stdin.lock();
-        let _count = watch_stream(reader, &criteria, log_format.as_ref(), |record| {
-            if no_color {
-                println!("{}", format_watch_line(record));
-            } else {
-                println!("{}", watch::format_watch_line_colored(record));
-            }
-        })
+        watch_stream(
+            reader,
+            &criteria,
+            log_format.as_ref(),
+            alert_engine.as_mut(),
+            &mut on_alert,
+            &mut display,
+        )
         .map_err(|e| format!("watch error: {}", e))?;
     } else {
-        // Read from file
-        let _count = watch::watch_file(file, &criteria, log_format.as_ref(), |record| {
-            if no_color {
-                println!("{}", format_watch_line(record));
-            } else {
-                println!("{}", watch::format_watch_line_colored(record));
-            }
-        })
+        watch::watch_file(
+            file,
+            &criteria,
+            log_format.as_ref(),
+            alert_engine.as_mut(),
+            &mut on_alert,
+            &mut display,
+        )
         .map_err(|e| format!("watch error: {}", e))?;
     }
 
@@ -561,6 +638,17 @@ mod tests {
     fn test_resolve_format_auto_detect() {
         let lines = vec![r#"{"level":"info","msg":"a"}"#, r#"{"level":"warn","msg":"b"}"#];
         assert!(matches!(resolve_format(None, None, &lines), LogFormat::Json));
+    }
+
+    #[test]
+    fn test_resolve_watch_format_invalid_falls_back_to_auto_detect() {
+        assert!(resolve_watch_format(Some("bogus")).is_none());
+    }
+
+    #[test]
+    fn test_normalize_alert_format_rejects_unknown_values() {
+        assert!(normalize_alert_format("yaml").is_err());
+        assert_eq!(normalize_alert_format("JSON").unwrap(), "json");
     }
 
     #[test]
