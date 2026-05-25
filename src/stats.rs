@@ -1,6 +1,8 @@
 use crate::record::{LogLevel, LogRecord};
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Statistics computed from a set of log records.
 #[derive(Debug, Clone)]
@@ -274,6 +276,77 @@ pub fn top_field_values(records: &[LogRecord], field: &str, n: usize) -> Vec<(St
     sorted
 }
 
+/// A single entry in the top-messages result.
+#[derive(Debug, Clone)]
+pub struct TopEntry {
+    pub normalized: String,
+    pub count: usize,
+    pub pct: f64,
+    pub representative: String,
+}
+
+static UUID_RE: OnceLock<Regex> = OnceLock::new();
+static TS_RE: OnceLock<Regex> = OnceLock::new();
+static INT_RE: OnceLock<Regex> = OnceLock::new();
+
+/// Replace volatile tokens (UUIDs, timestamps, integers) with stable placeholders.
+pub fn normalize_message(msg: &str) -> String {
+    let uuid_re = UUID_RE.get_or_init(|| {
+        Regex::new(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        )
+        .unwrap()
+    });
+    let ts_re = TS_RE.get_or_init(|| {
+        Regex::new(
+            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+        )
+        .unwrap()
+    });
+    let int_re = INT_RE.get_or_init(|| Regex::new(r"\b\d+\b").unwrap());
+
+    let s = uuid_re.replace_all(msg, "<uuid>");
+    let s = ts_re.replace_all(&s, "<ts>");
+    let s = int_re.replace_all(&s, "<id>");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Top N most frequent log messages after normalization.
+pub fn top_messages(records: &[LogRecord], n: usize) -> Vec<TopEntry> {
+    let total = records.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut representatives: HashMap<String, String> = HashMap::new();
+
+    for record in records {
+        let key = normalize_message(&record.message);
+        if !representatives.contains_key(&key) {
+            representatives.insert(key.clone(), record.message.clone());
+        }
+        *counts.entry(key).or_insert(0) += 1;
+    }
+
+    let mut entries: Vec<TopEntry> = counts
+        .into_iter()
+        .map(|(normalized, count)| {
+            let representative = representatives.remove(&normalized).unwrap_or_default();
+            TopEntry {
+                pct: count as f64 / total as f64 * 100.0,
+                normalized,
+                count,
+                representative,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| b.count.cmp(&a.count));
+    entries.truncate(n);
+    entries
+}
+
 /// Compute error rate as a fraction of total records.
 pub fn error_rate(records: &[LogRecord]) -> f64 {
     if records.is_empty() {
@@ -373,5 +446,90 @@ mod tests {
             LogRecord::new("c".to_string()).with_level(LogLevel::Fatal),
         ];
         assert!((error_rate(&records) - 2.0 / 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_normalize_uuid() {
+        let result = normalize_message("job abc12345-0000-0000-0000-000000000000 failed");
+        assert_eq!(result, "job <uuid> failed");
+    }
+
+    #[test]
+    fn test_normalize_timestamp() {
+        let result = normalize_message("connected at 2024-01-01T10:00:00Z done");
+        assert_eq!(result, "connected at <ts> done");
+    }
+
+    #[test]
+    fn test_normalize_number() {
+        let result = normalize_message("user 42 logged in");
+        assert_eq!(result, "user <id> logged in");
+    }
+
+    #[test]
+    fn test_normalize_combined() {
+        let result = normalize_message(
+            "connected user 42 at 2024-01-01T10:00:00Z job abc12345-0000-0000-0000-000000000000",
+        );
+        assert_eq!(result, "connected user <id> at <ts> job <uuid>");
+    }
+
+    #[test]
+    fn test_top_messages_groups_by_normalized() {
+        let records = vec![
+            LogRecord::new("raw1".to_string()).with_message("timeout for request 1".to_string()),
+            LogRecord::new("raw2".to_string()).with_message("timeout for request 2".to_string()),
+        ];
+        let entries = top_messages(&records, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 2);
+    }
+
+    #[test]
+    fn test_top_messages_counts_and_pct() {
+        let records = vec![
+            LogRecord::new("r1".to_string()).with_message("error 1".to_string()),
+            LogRecord::new("r2".to_string()).with_message("error 2".to_string()),
+            LogRecord::new("r3".to_string()).with_message("info msg".to_string()),
+        ];
+        let entries = top_messages(&records, 10);
+        // "error <id>" should have count=2, pct≈66.7
+        let top = entries.iter().find(|e| e.normalized == "error <id>").unwrap();
+        assert_eq!(top.count, 2);
+        assert!((top.pct - 66.666_f64).abs() < 0.1);
+        // pct values should sum to ≤ 100
+        let sum: f64 = entries.iter().map(|e| e.pct).sum();
+        assert!(sum <= 100.1);
+    }
+
+    #[test]
+    fn test_top_messages_limit() {
+        // Use alphabetically distinct messages that don't normalize to the same key
+        let msgs = ["alpha error", "beta warning", "gamma info", "delta ok", "epsilon fail"];
+        let records: Vec<LogRecord> = msgs
+            .iter()
+            .map(|m| LogRecord::new(m.to_string()).with_message(m.to_string()))
+            .collect();
+        let entries = top_messages(&records, 3);
+        assert_eq!(entries.len(), 3);
+    }
+
+    #[test]
+    fn test_top_messages_empty() {
+        let entries = top_messages(&[], 10);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn test_top_messages_representative_is_message() {
+        let records = vec![
+            LogRecord::new("raw_line_1".to_string())
+                .with_message("connect failed 99".to_string()),
+            LogRecord::new("raw_line_2".to_string()).with_message("connect failed 7".to_string()),
+        ];
+        let entries = top_messages(&records, 10);
+        assert_eq!(entries.len(), 1);
+        // representative is the first message seen, not the raw line
+        assert_eq!(entries[0].representative, "connect failed 99");
     }
 }
