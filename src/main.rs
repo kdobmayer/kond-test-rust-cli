@@ -19,7 +19,7 @@ use crate::watch::{format_watch_line, watch_stream};
 #[derive(Parser)]
 #[command(name = "logalyzer")]
 #[command(about = "A CLI log analyzer supporting multiple formats")]
-#[command(version = "0.1.0")]
+#[command(version = env!("CARGO_PKG_VERSION"))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
