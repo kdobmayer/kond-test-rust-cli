@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 use std::process;
 
 use crate::export::OutputFormat;
-use crate::filter::{parse_field_match, FilterCriteria};
+use crate::filter::{iter_matching, parse_field_match, FilterCriteria};
 use crate::format::{detect_format_multi, parse_content_with_format, LogFormat};
 use crate::record::LogLevel;
 use crate::stats::{BucketDuration, compute_level_rates, compute_stats, error_rate, top_field_values};
@@ -378,11 +378,10 @@ fn cmd_filter(
     let records = parse_content_with_format(&content, &format);
 
     let criteria = build_filter_criteria(level, min_level, after, before, field_matches, pattern)?;
-    let filtered = filter::filter_records(&records, &criteria);
 
     let display_records: Vec<_> = match limit {
-        Some(n) => filtered.into_iter().take(n).collect(),
-        None => filtered,
+        Some(n) => iter_matching(&records, &criteria).take(n).cloned().collect(),
+        None => iter_matching(&records, &criteria).cloned().collect(),
     };
 
     eprintln!(
