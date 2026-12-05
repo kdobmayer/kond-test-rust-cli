@@ -79,6 +79,9 @@ enum Commands {
         /// Show only first N matching records
         #[arg(short = 'n', long)]
         limit: Option<usize>,
+        /// Print only the count of matching records
+        #[arg(long)]
+        count: bool,
     },
 
     /// Show statistics and aggregations
@@ -171,6 +174,7 @@ fn main() {
             regex,
             output,
             limit,
+            count,
         } => cmd_filter(
             &file,
             level.as_deref(),
@@ -183,6 +187,7 @@ fn main() {
             regex.as_deref(),
             &output,
             limit,
+            count,
         ),
         Commands::Stats {
             file,
@@ -369,6 +374,7 @@ fn cmd_filter(
     regex_str: Option<&str>,
     output: &str,
     limit: Option<usize>,
+    count: bool,
 ) -> Result<(), String> {
     let content = read_input(file).map_err(|e| format!("failed to read input: {}", e))?;
     let lines: Vec<&str> = content.lines().collect();
@@ -379,6 +385,11 @@ fn cmd_filter(
 
     let criteria = build_filter_criteria(level, min_level, after, before, field_matches, pattern)?;
     let filtered = filter::filter_records(&records, &criteria);
+
+    if count {
+        println!("{}", filtered.len());
+        return Ok(());
+    }
 
     let display_records: Vec<_> = match limit {
         Some(n) => filtered.into_iter().take(n).collect(),
@@ -603,5 +614,54 @@ mod tests {
     #[test]
     fn test_build_filter_criteria_invalid_pattern() {
         assert!(build_filter_criteria(None, None, None, None, &[], Some("[invalid")).is_err());
+    }
+
+    #[test]
+    fn test_cmd_filter_count_only() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("logalyzer_test_count.log");
+        std::fs::write(
+            &path,
+            r#"{"level":"info","msg":"startup"}
+{"level":"error","msg":"boom"}
+{"level":"info","msg":"done"}
+"#,
+        )
+        .unwrap();
+        let file_str = path.to_str().unwrap();
+
+        let result = cmd_filter(
+            file_str,
+            Some("error"),
+            None,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            "table",
+            Some(0),
+            true,
+        );
+        assert!(result.is_ok());
+
+        let result2 = cmd_filter(
+            file_str,
+            Some("info"),
+            None,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            "table",
+            None,
+            false,
+        );
+        assert!(result2.is_ok());
+
+        let _ = std::fs::remove_file(path);
     }
 }
