@@ -13,7 +13,7 @@ use crate::export::OutputFormat;
 use crate::filter::{parse_field_match, FilterCriteria};
 use crate::format::{detect_format_multi, parse_content_with_format, LogFormat};
 use crate::record::LogLevel;
-use crate::stats::{BucketDuration, compute_level_rates, compute_stats, error_rate, top_field_values};
+use crate::stats::{BucketDuration, compute_level_rates, compute_stats, error_rate, top_field_values, top_messages};
 use crate::watch::{format_watch_line, watch_stream};
 
 #[derive(Parser)]
@@ -126,6 +126,24 @@ enum Commands {
         no_color: bool,
     },
 
+    /// Show top N most frequent log messages
+    Top {
+        /// Input file (use - for stdin)
+        file: String,
+        /// Number of top entries to show
+        #[arg(short = 'n', long, default_value = "10")]
+        limit: usize,
+        /// Force format (json, logfmt, syslog)
+        #[arg(long)]
+        format: Option<String>,
+        /// Custom regex pattern with named captures
+        #[arg(long)]
+        regex: Option<String>,
+        /// Output format (table, json, csv)
+        #[arg(short, long, default_value = "table")]
+        output: String,
+    },
+
     /// Export log records in various formats
     Export {
         /// Input file (use - for stdin)
@@ -216,6 +234,13 @@ fn main() {
             format.as_deref(),
             no_color,
         ),
+        Commands::Top {
+            file,
+            limit,
+            format,
+            regex,
+            output,
+        } => cmd_top(&file, limit, format.as_deref(), regex.as_deref(), &output),
         Commands::Export {
             file,
             format,
@@ -500,6 +525,39 @@ fn cmd_watch(
         })
         .map_err(|e| format!("watch error: {}", e))?;
     }
+
+    Ok(())
+}
+
+fn cmd_top(
+    file: &str,
+    limit: usize,
+    format_str: Option<&str>,
+    regex_str: Option<&str>,
+    output: &str,
+) -> Result<(), String> {
+    let content = read_input(file).map_err(|e| format!("failed to read input: {}", e))?;
+    let lines: Vec<&str> = content.lines().collect();
+    let format = resolve_format(format_str, regex_str, &lines);
+    let records = parse_content_with_format(&content, &format);
+
+    let all_entries = top_messages(&records, records.len().max(1));
+    let total_groups = all_entries.len();
+    let entries: Vec<_> = all_entries.into_iter().take(limit).collect();
+
+    eprintln!(
+        "{} distinct groups from {} total records",
+        total_groups,
+        records.len()
+    );
+
+    let out_format = OutputFormat::from_str(output)
+        .ok_or_else(|| format!("unknown output format: {}", output))?;
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    export::export_top_messages(&mut handle, &entries, out_format, total_groups)
+        .map_err(|e| format!("export error: {}", e))?;
 
     Ok(())
 }

@@ -1,5 +1,5 @@
 use crate::record::LogRecord;
-use crate::stats::{LogStats, RateBucket};
+use crate::stats::{LogStats, RateBucket, TopEntry};
 use std::io::{self, Write};
 
 /// Output format for export.
@@ -244,6 +244,80 @@ fn export_stats_csv<W: Write>(writer: &mut W, stats: &LogStats) -> io::Result<()
     Ok(())
 }
 
+/// Export top-messages entries in the specified format.
+/// `total_groups` is the count of all distinct groups before any `--limit` truncation.
+pub fn export_top_messages<W: Write>(
+    w: &mut W,
+    entries: &[TopEntry],
+    format: OutputFormat,
+    total_groups: usize,
+) -> io::Result<()> {
+    match format {
+        OutputFormat::Table => export_top_table(w, entries, total_groups),
+        OutputFormat::Json => export_top_json(w, entries),
+        OutputFormat::Csv => export_top_csv(w, entries),
+    }
+}
+
+fn export_top_table<W: Write>(w: &mut W, entries: &[TopEntry], total_groups: usize) -> io::Result<()> {
+    writeln!(w, "{:>4}  {:>8}  {:>6}  {}", "RANK", "COUNT", "PCT%", "MESSAGE")?;
+    writeln!(w, "{}", "-".repeat(80))?;
+    for (i, entry) in entries.iter().enumerate() {
+        writeln!(
+            w,
+            "{:>4}  {:>8}  {:>5.1}%  {}",
+            i + 1,
+            entry.count,
+            entry.pct,
+            entry.normalized
+        )?;
+        writeln!(w, "            repr: {}", entry.representative)?;
+    }
+    if entries.len() < total_groups {
+        writeln!(w, "\n(showing {} of {} groups)", entries.len(), total_groups)?;
+    } else {
+        writeln!(w, "\n({} groups)", total_groups)?;
+    }
+    Ok(())
+}
+
+fn export_top_json<W: Write>(w: &mut W, entries: &[TopEntry]) -> io::Result<()> {
+    use serde_json::json;
+    let arr: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            json!({
+                "rank": i + 1,
+                "count": e.count,
+                "pct": e.pct,
+                "normalized": e.normalized,
+                "representative": e.representative,
+            })
+        })
+        .collect();
+    let json_str = serde_json::to_string_pretty(&arr)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    writeln!(w, "{}", json_str)?;
+    Ok(())
+}
+
+fn export_top_csv<W: Write>(w: &mut W, entries: &[TopEntry]) -> io::Result<()> {
+    writeln!(w, "rank,count,pct,normalized,representative")?;
+    for (i, entry) in entries.iter().enumerate() {
+        writeln!(
+            w,
+            "{},{},{:.2},{},{}",
+            i + 1,
+            entry.count,
+            entry.pct,
+            csv_escape(&entry.normalized),
+            csv_escape(&entry.representative),
+        )?;
+    }
+    Ok(())
+}
+
 /// Format a single record as a one-line summary.
 pub fn format_record_oneline(record: &LogRecord) -> String {
     let ts = record
@@ -365,5 +439,110 @@ mod tests {
         let line = format_record_oneline(&record);
         assert!(line.contains("[WARN]"));
         assert!(line.contains("disk full"));
+    }
+
+    fn sample_top_entries() -> Vec<TopEntry> {
+        vec![
+            TopEntry {
+                normalized: "timeout for request <id>".to_string(),
+                count: 10,
+                pct: 50.0,
+                representative: "timeout for request 1".to_string(),
+            },
+            TopEntry {
+                normalized: "connect failed".to_string(),
+                count: 6,
+                pct: 30.0,
+                representative: "connect failed".to_string(),
+            },
+            TopEntry {
+                normalized: "ok".to_string(),
+                count: 4,
+                pct: 20.0,
+                representative: "ok".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn test_export_top_table_headers() {
+        let entries = sample_top_entries();
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &entries, 3).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let first_line = output.lines().next().unwrap();
+        assert!(first_line.contains("COUNT"));
+        assert!(first_line.contains("PCT"));
+        // header + 3 data rows (each with a repr line) + separator + footer
+        assert_eq!(output.lines().filter(|l| l.contains("timeout") || l.contains("connect") || l.contains("ok")).count(), 6);
+    }
+
+    #[test]
+    fn test_export_top_table_footer_shows_total_when_limited() {
+        let entries = sample_top_entries(); // 3 entries shown
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &entries, 10).unwrap(); // 10 total distinct groups
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("showing 3 of 10 groups"));
+    }
+
+    #[test]
+    fn test_export_top_table_footer_no_limit() {
+        let entries = sample_top_entries(); // 3 entries = 3 total
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &entries, 3).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("(3 groups)"));
+        assert!(!output.contains("showing"));
+    }
+
+    #[test]
+    fn test_export_top_json_structure() {
+        let entries = sample_top_entries();
+        let mut buf = Vec::new();
+        export_top_json(&mut buf, &entries).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let first = &arr[0];
+        assert!(first.get("rank").is_some());
+        assert!(first.get("count").is_some());
+        assert!(first.get("pct").is_some());
+        assert!(first.get("normalized").is_some());
+        assert!(first.get("representative").is_some());
+    }
+
+    #[test]
+    fn test_export_top_csv_header() {
+        let entries = sample_top_entries();
+        let mut buf = Vec::new();
+        export_top_csv(&mut buf, &entries).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let first_line = output.lines().next().unwrap();
+        assert!(first_line.contains("rank"));
+        assert!(first_line.contains("count"));
+        assert!(first_line.contains("pct"));
+        assert!(first_line.contains("normalized"));
+        assert!(first_line.contains("representative"));
+        assert_eq!(output.lines().count(), 4); // header + 3 data rows
+    }
+
+    #[test]
+    fn test_export_top_empty() {
+        let entries: Vec<TopEntry> = Vec::new();
+        let mut buf = Vec::new();
+        export_top_table(&mut buf, &entries, 0).unwrap();
+        assert!(!String::from_utf8(buf).unwrap().is_empty());
+
+        let mut buf = Vec::new();
+        export_top_json(&mut buf, &entries).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 0);
+
+        let mut buf = Vec::new();
+        export_top_csv(&mut buf, &entries).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap().lines().count(), 1); // header only
     }
 }
